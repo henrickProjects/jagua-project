@@ -214,11 +214,38 @@ def baixar_comprovante_cnpja(cnpj_limpo, codigo_certificado):
         return None, "erro", str(e)
 
 
+def aquecer_ie_detalhada(cnpj_limpo):
+    """Atualiza o cache do CCC da UF do estabelecimento no modo DETAILED."""
+    url = f"https://api.cnpja.com/v2/establishments/{cnpj_limpo}"
+    headers = {"Authorization": API_KEY}
+    params = {
+        "expand": "stateRegistry",
+        "stateRegistry.view": "DETAILED",
+    }
+    if CNPJA_CERT_MAX_AGE:
+        params["stateRegistry.maxAge"] = CNPJA_CERT_MAX_AGE
+    try:
+        r = requests.get(url, headers=headers, params=params, timeout=35)
+        if r.status_code not in (200, 206):
+            print(f"[IE DETAILED {r.status_code}] {cnpj_limpo}: {r.text[:200]}")
+        return r.json() if r.status_code in (200, 206) else None
+    except requests.RequestException as e:
+        print(f"[IE DETAILED EXC] {cnpj_limpo}: {e}")
+        return None
+
+
 def buscar_pdfs_cliente(cnpj_limpo):
     """Baixa Cartão CNPJ e Inscrição Estadual (CCC) em paralelo."""
     with ThreadPoolExecutor(max_workers=2) as executor:
+        # 1) Já dispara o Cartão CNPJ em paralelo
         fut_cnpj = executor.submit(baixar_comprovante_cnpja, cnpj_limpo, "RFB_REGISTRATION")
+
+        # 2) Atualiza o cache da IE detalhada antes de pedir o PDF do CCC
+        aquecer_ie_detalhada(cnpj_limpo)
+
+        # 3) Só então solicita o PDF da Inscrição Estadual
         fut_ie = executor.submit(baixar_comprovante_cnpja, cnpj_limpo, "CCC_REGISTRATIONS")
+
         return fut_cnpj.result(), fut_ie.result()
 
 
