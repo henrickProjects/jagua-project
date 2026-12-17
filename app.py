@@ -58,16 +58,21 @@ os.makedirs("./temp", exist_ok=True)
 AVATAR_PADRAO = {
     "skinTone": "#f1c29b",
     "hairStyle": "fade",
-    "hairColor": "#231a15",
+    "hairColor": "#1c1816",
     "eyeStyle": "normal",
-    "eyeColor": "#3b2a20",
+    "eyeColor": "#2c1e16",
     "eyebrowStyle": "normal",
     "mouthStyle": "sorriso",
     "beardStyle": "nenhuma",
-    "beardColor": "#231a15",
+    "beardColor": "#1c1816",
     "accessories": [],
     "bgColor": "#0b2d4d",
 }
+
+
+@app.route("/", methods=["GET"])
+def health():
+    return jsonify({"status": "ok"}), 200
 
 
 # ---------- BANCO DE DADOS (SUPABASE / POSTGRESQL) ----------
@@ -106,11 +111,19 @@ def init_db():
                         display_name TEXT NOT NULL,
                         password_hash TEXT NOT NULL,
                         avatar_json JSONB NOT NULL,
+                        avatar_criado BOOLEAN NOT NULL DEFAULT FALSE,
                         rep_nome TEXT NOT NULL DEFAULT '',
                         rep_codigo TEXT NOT NULL DEFAULT '',
+                        rep_configurado BOOLEAN NOT NULL DEFAULT FALSE,
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
                     """
+                )
+                cur.execute(
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_criado BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+                cur.execute(
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS rep_configurado BOOLEAN NOT NULL DEFAULT FALSE"
                 )
                 cur.execute(
                     """
@@ -130,8 +143,7 @@ def init_db():
                 cur.execute("ALTER TABLE users ENABLE ROW LEVEL SECURITY")
                 cur.execute("ALTER TABLE cadastros_log ENABLE ROW LEVEL SECURITY")
             conn.commit()
-    except psycopg2.errors.UniqueViolation:
-        # Pode ocorrer se dois workers criarem a tabela ao mesmo tempo na subida
+    except (psycopg2.errors.UniqueViolation, psycopg2.errors.DuplicateTable):
         pass
 
 
@@ -199,7 +211,6 @@ def contar_cadastros_mes(cur, user_id, mes_ref=None):
 
 
 def registrar_cadastros(user_id, itens):
-    """itens: lista de tuplas (cnpj_limpo, nome_cliente). Retorna total atualizado no mês."""
     mes_ref = mes_atual_br()
     timestamp = agora_br()
     with get_db() as conn:
@@ -231,14 +242,19 @@ def montar_usuario_payload(cur, user_row):
     )
     rows_log = cur.fetchall()
     avatar = ler_avatar_banco(user_row["avatar_json"])
+    rep_nome = user_row["rep_nome"] or ""
+    rep_codigo = user_row["rep_codigo"] or ""
 
     return {
         "id": user_row["id"],
         "username": user_row["username"],
         "display_name": user_row["display_name"],
         "avatar": avatar,
-        "rep_nome": user_row["rep_nome"] or "",
-        "rep_codigo": user_row["rep_codigo"] or "",
+        "avatar_criado": bool(user_row.get("avatar_criado", False)),
+        "rep_nome": rep_nome,
+        "rep_codigo": rep_codigo,
+        "rep_configurado": bool(user_row.get("rep_configurado", False))
+        or bool(rep_nome.strip() and rep_codigo.strip()),
         "cadastros_mes": total_mes,
         "meta_mes": META_MENSAL,
         "mes_ref": mes_ref,
@@ -319,16 +335,13 @@ def api_register():
     username = str(dados.get("username") or "").strip().lower()
     display_name = str(dados.get("display_name") or "").strip()
     password = str(dados.get("password") or "")
-    rep_nome = str(dados.get("rep_nome") or "").strip()[:100]
-    rep_codigo = str(dados.get("rep_codigo") or "").strip()[:40]
-    avatar = sanitizar_avatar(dados.get("avatar"))
 
     if len(display_name) < 2 or len(display_name) > 40:
-        return jsonify({"erro": "validacao", "mensagem": "Informe seu nome (entre 2 e 40 caracteres)."}), 400
+        return jsonify({"erro": "validacao", "mensagem": "Nome deve ter entre 2 e 40 caracteres."}), 400
     if len(username) < 3 or len(username) > 60 or not re.match(r"^[a-z0-9._@-]+$", username):
-        return jsonify({"erro": "validacao", "mensagem": "Usuário inválido (use letras, números, . _ - ou e-mail)."}), 400
+        return jsonify({"erro": "validacao", "mensagem": "Usuário inválido."}), 400
     if len(password) < 6:
-        return jsonify({"erro": "validacao", "mensagem": "A senha precisa ter pelo menos 6 caracteres."}), 400
+        return jsonify({"erro": "validacao", "mensagem": "Senha mínima: 6 caracteres."}), 400
 
     pw_hash = generate_password_hash(password)
     criado_em = agora_br()
@@ -338,20 +351,19 @@ def api_register():
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO users (username, display_name, password_hash, avatar_json, rep_nome, rep_codigo, created_at)
-                    VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s)
-                    RETURNING *
+                    INSERT INTO users (
+                        username, display_name, password_hash, avatar_json,
+                        avatar_criado, rep_nome, rep_codigo, rep_configurado, created_at
+                    )
+                    VALUES (%s, %s, %s, %s::jsonb, FALSE, '', '', FALSE, %s)
                     """,
-                    (username, display_name, pw_hash, json.dumps(avatar), rep_nome, rep_codigo, criado_em),
+                    (username, display_name, pw_hash, json.dumps(AVATAR_PADRAO), criado_em),
                 )
-                user_row = cur.fetchone()
-                payload_user = montar_usuario_payload(cur, user_row)
             conn.commit()
     except psycopg2.errors.UniqueViolation:
-        return jsonify({"erro": "usuario_existente", "mensagem": "Esse usuário/e-mail já está em uso."}), 409
+        return jsonify({"erro": "usuario_existente", "mensagem": "Usuário já existe."}), 409
 
-    token = gerar_token(payload_user["id"])
-    return jsonify({"token": token, "user": payload_user}), 201
+    return jsonify({"ok": True, "username": username}), 201
 
 
 @app.route("/api/auth/login", methods=["POST"])
@@ -393,11 +405,14 @@ def api_update_representante():
     rep_nome = str(dados.get("nome_representante") or "").strip()[:100]
     rep_codigo = str(dados.get("codigo_representante") or "").strip()[:40]
 
+    if not rep_nome or not rep_codigo:
+        return jsonify({"erro": "validacao", "mensagem": "Preencha nome e código."}), 400
+
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                UPDATE users SET rep_nome = %s, rep_codigo = %s
+                UPDATE users SET rep_nome = %s, rep_codigo = %s, rep_configurado = TRUE
                 WHERE id = %s
                 RETURNING *
                 """,
@@ -427,7 +442,7 @@ def api_update_perfil():
         with conn.cursor() as cur:
             cur.execute(
                 """
-                UPDATE users SET display_name = %s, avatar_json = %s::jsonb
+                UPDATE users SET display_name = %s, avatar_json = %s::jsonb, avatar_criado = TRUE
                 WHERE id = %s
                 RETURNING *
                 """,
