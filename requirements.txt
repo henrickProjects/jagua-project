@@ -1,6 +1,7 @@
 Flask
-requests
 Flask-Cors
+requests
 openpyxl
 gunicorn
 python-dotenv
+psycopg2-binary
