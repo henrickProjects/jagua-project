@@ -4,4 +4,3 @@ requests
 openpyxl
 gunicorn
 python-dotenv
-reportlab
