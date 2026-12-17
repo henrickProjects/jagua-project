@@ -1,6 +1,6 @@
 Flask
-Flask-Cors
 requests
+Flask-Cors
 openpyxl
 gunicorn
 python-dotenv
