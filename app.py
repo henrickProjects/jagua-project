@@ -1,26 +1,45 @@
 from flask import Flask, request, send_file, jsonify
 from flask_cors import CORS
+from concurrent.futures import ThreadPoolExecutor
+import io
 import os
 import time
 import re
+import shutil
+import tempfile
+import zipfile
 import requests
 from openpyxl import load_workbook
-import shutil
 from dotenv import load_dotenv
 
 load_dotenv() # Carrega as variáveis do arquivo .env localmente
 
 app = Flask(__name__)
-CORS(app, expose_headers=["Content-Disposition"])
+CORS(
+    app,
+    expose_headers=[
+        "Content-Disposition",
+        "X-IE-Status",
+        "X-IE-Motivo",
+        "X-CNPJ-Status",
+        "X-IE-Indisponiveis",
+        "X-Parcial",
+    ],
+)
 
 # ================= CONFIGURAÇÕES =================
 # A chave agora não fica exposta no código. Configure no painel do Render!
 API_KEY = os.environ.get("API_KEY")
 ARQUIVO_MODELO = "SUPERMERCADO PONTO CERTO_CADASTRO (1).xlsx"
+
+# Opcional no Render: ex. "45d" (padrão da API), "7d", "1d" ou "5m"
+CNPJA_CERT_MAX_AGE = os.environ.get("CNPJA_CERT_MAX_AGE", "").strip()
 # =================================================
 
 os.makedirs("./temp", exist_ok=True)
 
+
+# ---------- BLOCO ORIGINAL DA PLANILHA (NÃO ALTERADO) ----------
 def consultar_cnpj(cnpj):
     url = f"https://api.cnpja.com/office/{cnpj}?registrations=PR"
     headers = {"Authorization": API_KEY}
@@ -135,48 +154,219 @@ def gerar_excel(cnpj_limpo, pasta_destino, nome_rep="", codigo_rep=""):
     except Exception as e:
         print(f"Erro ao manipular o Excel: {e}")
         return None, "servidor"
+# -----------------------------------------------------------------
+
+
+# ---------- NOVO: EMISSÃO DOS COMPROVANTES PDF (API v2) ----------
+def baixar_comprovante_cnpja(cnpj_limpo, codigo_certificado):
+    """
+    Chama GET /v2/establishments/{taxId}/dossier para um único comprovante.
+    Retorna (pdf_bytes | None, status, mensagem_log).
+      status: "ok", "parcial", "sem_registro", "creditos", "autorizacao", "timeout", "erro"
+    """
+    if not API_KEY:
+        return None, "autorizacao", "API_KEY não configurada."
+
+    url = f"https://api.cnpja.com/v2/establishments/{cnpj_limpo}/dossier"
+    headers = {"Authorization": API_KEY, "Accept": "application/pdf"}
+    params = {"certificates": codigo_certificado}
+    if CNPJA_CERT_MAX_AGE:
+        params["maxAge"] = CNPJA_CERT_MAX_AGE
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=65)
+        content_type = response.headers.get("Content-Type", "").lower()
+
+        if response.status_code == 200 and "pdf" in content_type:
+            return response.content, "ok", None
+
+        if response.status_code == 206 and "pdf" in content_type:
+            return response.content, "parcial", "Retorno 206 (parcial/cache)."
+
+        erro_json = {}
+        try:
+            erro_json = response.json()
+        except ValueError:
+            pass
+        codigo_erro = erro_json.get("code", "")
+
+        if response.status_code == 404:
+            print(f"[DOSSIER 404] {cnpj_limpo} {codigo_certificado}: {codigo_erro}")
+            return None, "sem_registro", codigo_erro or "ESTABLISHMENT_DOSSIER_EMPTY"
+
+        if response.status_code == 402:
+            print(f"[DOSSIER 402] {cnpj_limpo} {codigo_certificado}: {codigo_erro}")
+            return None, "creditos", codigo_erro or "QUOTA_EXCEEDED"
+
+        if response.status_code in (401, 403):
+            print(f"[DOSSIER {response.status_code}] {cnpj_limpo} {codigo_certificado}: {codigo_erro}")
+            return None, "autorizacao", codigo_erro or "API_KEY_INVALID"
+
+        if response.status_code == 504:
+            print(f"[DOSSIER 504] {cnpj_limpo} {codigo_certificado}: timeout na API")
+            return None, "timeout", "REQUEST_TIMED_OUT"
+
+        print(f"[DOSSIER {response.status_code}] {cnpj_limpo} {codigo_certificado}: {response.text[:200]}")
+        return None, "erro", f"HTTP_{response.status_code}"
+
+    except requests.RequestException as e:
+        print(f"[DOSSIER EXC] {cnpj_limpo} {codigo_certificado}: {e}")
+        return None, "erro", str(e)
+
+
+def buscar_pdfs_cliente(cnpj_limpo):
+    """Baixa Cartão CNPJ e Inscrição Estadual (CCC) em paralelo."""
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        fut_cnpj = executor.submit(baixar_comprovante_cnpja, cnpj_limpo, "RFB_REGISTRATION")
+        fut_ie = executor.submit(baixar_comprovante_cnpja, cnpj_limpo, "CCC_REGISTRATIONS")
+        return fut_cnpj.result(), fut_ie.result()
+
+
+def montar_pacote_cliente(zf, pasta_prefixo, cnpj_limpo, caminho_excel):
+    """
+    Adiciona a planilha original + Cartão CNPJ PDF + Inscrição Estadual PDF ao ZIP.
+    Retorna dicionário de metadados de status.
+    """
+    nome_excel = os.path.basename(caminho_excel)
+    nome_seguro = nome_excel.removesuffix("_cadastro.xlsx")
+    base = f"{pasta_prefixo}/" if pasta_prefixo else ""
+
+    zf.write(caminho_excel, arcname=f"{base}{nome_excel}")
+
+    (pdf_cnpj, status_cnpj, _), (pdf_ie, status_ie, _) = buscar_pdfs_cliente(cnpj_limpo)
+
+    # Erros críticos de conta/cota abortam para avisar o operador
+    if status_cnpj == "creditos" or status_ie == "creditos":
+        return {"erro": "creditos"}
+    if status_cnpj == "autorizacao" or status_ie == "autorizacao":
+        return {"erro": "autorizacao"}
+
+    if pdf_cnpj:
+        zf.writestr(f"{base}{nome_seguro}_cartao_cnpj.pdf", pdf_cnpj)
+    if pdf_ie:
+        zf.writestr(f"{base}{nome_seguro}_inscricao_estadual.pdf", pdf_ie)
+
+    return {
+        "erro": None,
+        "nome_seguro": nome_seguro,
+        "cnpj_ok": pdf_cnpj is not None,
+        "ie_ok": pdf_ie is not None,
+        "ie_motivo": "sem_registro" if status_ie == "sem_registro" else ("ok" if pdf_ie else "erro_download"),
+        "parcial": status_cnpj == "parcial" or status_ie == "parcial",
+    }
+# -----------------------------------------------------------------
+
 
 @app.route('/gerar_unico', methods=['POST'])
 def rota_unico():
-    dados = request.json
-    cnpj_limpo = dados.get('cnpj')
+    dados = request.get_json(silent=True) or {}
+    cnpj_limpo = re.sub(r'\D', '', str(dados.get('cnpj') or ''))
     nome_rep = dados.get('nome_representante', '')
     codigo_rep = dados.get('codigo_representante', '')
-    
-    caminho_arquivo, erro = gerar_excel(cnpj_limpo, "./temp", nome_rep, codigo_rep)
-    
-    if erro == "creditos":
-        return jsonify({"erro": "creditos"}), 400
-    elif erro == "servidor" or not caminho_arquivo:
-        return jsonify({"erro": "servidor"}), 500
-        
-    if os.path.exists(caminho_arquivo):
-        return send_file(caminho_arquivo, as_attachment=True, download_name=os.path.basename(caminho_arquivo))
-    else:
-        return jsonify({"erro": "servidor"}), 500
+
+    if len(cnpj_limpo) != 14:
+        return jsonify({"erro": "cnpj_invalido", "mensagem": "CNPJ inválido."}), 400
+
+    pasta_temp = tempfile.mkdtemp(dir="./temp")
+    try:
+        caminho_arquivo, erro = gerar_excel(cnpj_limpo, pasta_temp, nome_rep, codigo_rep)
+        if erro == "creditos":
+            return jsonify({"erro": "creditos"}), 400
+        elif erro == "servidor" or not caminho_arquivo:
+            return jsonify({"erro": "servidor"}), 500
+
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+            resultado = montar_pacote_cliente(zf, "", cnpj_limpo, caminho_arquivo)
+
+        if resultado.get("erro") == "creditos":
+            return jsonify({"erro": "creditos"}), 400
+        if resultado.get("erro") == "autorizacao":
+            return jsonify({
+                "erro": "autorizacao",
+                "mensagem": "Chave de API sem permissão para emitir comprovantes PDF (v2)."
+            }), 403
+
+        zip_buffer.seek(0)
+        response = send_file(
+            zip_buffer,
+            mimetype="application/zip",
+            as_attachment=True,
+            download_name=f"{resultado['nome_seguro']}_{cnpj_limpo}.zip",
+        )
+        response.headers["X-CNPJ-Status"] = "ok" if resultado["cnpj_ok"] else "indisponivel"
+        response.headers["X-IE-Status"] = "ok" if resultado["ie_ok"] else "indisponivel"
+        response.headers["X-IE-Motivo"] = resultado["ie_motivo"]
+        response.headers["X-Parcial"] = "true" if resultado["parcial"] else "false"
+        return response
+    finally:
+        shutil.rmtree(pasta_temp, ignore_errors=True)
+
 
 @app.route('/gerar_multiplos', methods=['POST'])
 def rota_multiplos():
-    dados = request.json
-    lista_cnpjs = dados.get('cnpjs', [])
+    dados = request.get_json(silent=True) or {}
+    lista_bruta = dados.get('cnpjs', [])
     nome_rep = dados.get('nome_representante', '')
     codigo_rep = dados.get('codigo_representante', '')
-    
-    pasta_lote = f"./temp/lote_{int(time.time())}"
-    os.makedirs(pasta_lote, exist_ok=True)
-    
-    for cnpj in lista_cnpjs:
-        caminho_arquivo, erro = gerar_excel(cnpj, pasta_lote, nome_rep, codigo_rep)
-        if erro == "creditos":
-            return jsonify({"erro": "creditos"}), 400
-        elif erro == "servidor":
-            return jsonify({"erro": "servidor"}), 500
-        time.sleep(0.5) 
-        
-    caminho_zip_base = f"./temp/cadastros_lote"
-    shutil.make_archive(caminho_zip_base, 'zip', pasta_lote)
-    
-    return send_file(f"{caminho_zip_base}.zip", as_attachment=True, download_name='cadastros_multiplos.zip')
+
+    lista_cnpjs = list(dict.fromkeys(
+        c for c in (re.sub(r'\D', '', str(x or '')) for x in lista_bruta) if len(c) == 14
+    ))
+    if not lista_cnpjs:
+        return jsonify({"erro": "cnpj_invalido", "mensagem": "Insira pelo menos um CNPJ válido."}), 400
+
+    pasta_lote = tempfile.mkdtemp(dir="./temp")
+    sem_ie = []
+    sem_cnpj_pdf = []
+    teve_parcial = False
+
+    try:
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+            for idx, cnpj in enumerate(lista_cnpjs):
+                caminho_arquivo, erro = gerar_excel(cnpj, pasta_lote, nome_rep, codigo_rep)
+                if erro == "creditos":
+                    return jsonify({"erro": "creditos"}), 400
+                elif erro == "servidor" or not caminho_arquivo:
+                    return jsonify({"erro": "servidor"}), 500
+
+                nome_seguro_pasta = os.path.basename(caminho_arquivo).removesuffix("_cadastro.xlsx")
+                pasta_cliente = f"{nome_seguro_pasta}_{cnpj}"
+                resultado = montar_pacote_cliente(zf, pasta_cliente, cnpj, caminho_arquivo)
+
+                if resultado.get("erro") == "creditos":
+                    return jsonify({"erro": "creditos"}), 400
+                if resultado.get("erro") == "autorizacao":
+                    return jsonify({
+                        "erro": "autorizacao",
+                        "mensagem": "Chave de API sem permissão para emitir comprovantes PDF (v2)."
+                    }), 403
+
+                if not resultado["ie_ok"]:
+                    sem_ie.append(cnpj)
+                if not resultado["cnpj_ok"]:
+                    sem_cnpj_pdf.append(cnpj)
+                if resultado["parcial"]:
+                    teve_parcial = True
+
+                if idx < len(lista_cnpjs) - 1:
+                    time.sleep(0.5)
+
+        zip_buffer.seek(0)
+        response = send_file(
+            zip_buffer,
+            mimetype="application/zip",
+            as_attachment=True,
+            download_name="cadastros_multiplos.zip",
+        )
+        response.headers["X-IE-Indisponiveis"] = ",".join(sem_ie)
+        response.headers["X-CNPJ-Status"] = "indisponivel" if sem_cnpj_pdf else "ok"
+        response.headers["X-Parcial"] = "true" if teve_parcial else "false"
+        return response
+    finally:
+        shutil.rmtree(pasta_lote, ignore_errors=True)
+
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000)
