@@ -75,6 +75,18 @@ def health():
     return jsonify({"status": "ok"}), 200
 
 
+@app.route("/api/ping", methods=["GET"])
+def ping():
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        return jsonify({"status": "ok"}), 200
+    except Exception:
+        return jsonify({"status": "erro"}), 503
+
+
 # ---------- BANCO DE DADOS (SUPABASE / POSTGRESQL) ----------
 @contextmanager
 def get_db():
